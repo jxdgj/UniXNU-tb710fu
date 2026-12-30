@@ -51,12 +51,13 @@ workflows:
       - name: Install official host tools
         script: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          brew install llvm lld mtools dtc ninja
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
           fi
           export PATH="$(brew --prefix unifdef)/bin:$PATH"
           which unifdef
+          which ninja && ninja --version
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
