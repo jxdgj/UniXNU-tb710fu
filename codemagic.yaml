@@ -1,0 +1,111 @@
+workflows:
+  tb710fu-kernel-prelink:
+    name: TB710FU macOS 27 kernel prelink (f98ebf3)
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: '26.6'
+      vars:
+        DEVELOPER_DIR: /Applications/Xcode-26.6.app/Contents/Developer
+        HOMEBREW_NO_AUTO_UPDATE: 1
+        HOMEBREW_NO_INSTALL_CLEANUP: 1
+        HOMEBREW_NO_ENV_HINTS: 1
+        JOBS: '4'
+        RUNNER_TEMP: /tmp
+        GITHUB_REPOSITORY: jxdgj/UniXNU-tb710fu
+    scripts:
+      - name: Verify pinned commit and checkout official framework sources
+        script: |
+          set -euo pipefail
+          git cat-file -e f98ebf3a78a95d4df43557f6977fd636048efc37^{commit} 2>/dev/null || git fetch -q --no-tags --depth=1 --no-filter origin f98ebf3a78a95d4df43557f6977fd636048efc37
+          git checkout -q --detach f98ebf3a78a95d4df43557f6977fd636048efc37
+          test "$(git rev-parse HEAD)" = "f98ebf3a78a95d4df43557f6977fd636048efc37"
+          git init -q .work/UniXNU
+          git -C .work/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C .work/UniXNU fetch -q --no-tags --depth=1 --no-filter origin 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          git -C .work/UniXNU checkout -q --detach FETCH_HEAD
+          test "$(git -C .work/UniXNU rev-parse HEAD)" = "0c1bac3d51a3009dca1708b15a5198f4b43d057a"
+          git init -q .work/Adreno740
+          git -C .work/Adreno740 remote add origin https://github.com/UniXNU/Adreno740.git
+          git -C .work/Adreno740 fetch -q --no-tags --depth=1 --no-filter origin 0bd6c5e4528833401bd635224862c3f111587866
+          git -C .work/Adreno740 checkout -q --detach FETCH_HEAD
+          test "$(git -C .work/Adreno740 rev-parse HEAD)" = "0bd6c5e4528833401bd635224862c3f111587866"
+          sw_vers
+          uname -m
+          xcodebuild -version
+      - name: Validate macOS profile and source locks
+        script: |
+          set -euo pipefail
+          python3 --version
+          python3 tools/ci_kernel.py configure
+      - name: Run official host checks for CDC, boot marks, power and UCSI
+        script: |
+          set -euo pipefail
+          python3 scripts/check_usb_cdc_protocol.py
+          python3 scripts/check_usb_cdc_hardware.py
+          python3 scripts/check_usb_cdc_transport.py
+          python3 scripts/check_boot_mark_names.py
+          python3 scripts/check-tb710fu-power-host.py
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o /tmp/tb710fu-ucsi-test
+          /tmp/tb710fu-ucsi-test
+      - name: Install official host tools
+        script: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+          fi
+          export PATH="$(brew --prefix unifdef)/bin:$PATH"
+          which unifdef
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          df -h .
+      - name: Initialize pinned submodules and XnuPrelink revision
+        script: |
+          set -euo pipefail
+          git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main
+          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
+      - name: Build and verify native arm64e kernel
+        script: |
+          set -euo pipefail
+          export PATH="$(brew --prefix unifdef)/bin:$PATH"
+          export GITHUB_SHA="$(git rev-parse HEAD)"
+          python3 tools/ci_kernel.py native
+      - name: Strictly prelink the native kernel
+        script: |
+          set -euo pipefail
+          export PATH="$(brew --prefix unifdef)/bin:$PATH"
+          export GITHUB_SHA="$(git rev-parse HEAD)"
+          python3 tools/ci_kernel.py prelink
+      - name: Build CoreAudio HAL, verify DarwinBoot parser and build Wi-Fi supplicant
+        script: |
+          set -euo pipefail
+          export PATH="$(brew --prefix unifdef)/bin:$PATH"
+          if [ -f scripts/build-tb710fu-audio-hal.py ]; then
+            python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
+          fi
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho" 2>&1 | tee .work/artifacts/loader-parser.log
+          python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
+          [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json || true
+          deps="$work/tree/.cache/sources/ath12k-deps"
+          if [ -d "$deps" ]; then
+            rm -rf drivers/Ath12kWifi/deps
+            ln -s "$(cd "$deps" && pwd)" drivers/Ath12kWifi/deps
+          fi
+          python3 drivers/Ath12kWifi/tools/build-supplicant.py --target macos
+          mkdir -p .work/artifacts/wifi
+          cp drivers/Ath12kWifi/out/wpa-macos/bin/wpa_supplicant .work/artifacts/wifi/unixnu-wpa_supplicant
+          cp drivers/Ath12kWifi/out/wpa-macos/report.json .work/artifacts/wifi/wpa_supplicant-report.json
+      - name: Collect artifacts and package archive
+        script: |
+          set -euo pipefail
+          python3 tools/ci_kernel.py collect
+          ditto -c -k --keepParent .work/artifacts tb710fu-prelink-artifacts.zip
+          shasum -a 256 tb710fu-prelink-artifacts.zip
+    artifacts:
+      - tb710fu-prelink-artifacts.zip
